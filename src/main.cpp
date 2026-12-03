@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr const char* VERSION = "0.3";
+constexpr const char* VERSION = "0.4";
 
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
 // If red and green come out swapped on your board, use NEO_RGB.
@@ -96,7 +96,7 @@ void scanFiles() {
         String name = dir.fileName();
         String lower = name;
         lower.toLowerCase();
-        if (lower.endsWith(".tap")) files.push_back(name);
+        if (lower.endsWith(".tap") || lower.endsWith(".tzx")) files.push_back(name);
     }
     std::sort(files.begin(), files.end(),
               [](const String& a, const String& b) { return strcasecmp(a.c_str(), b.c_str()) < 0; });
@@ -199,7 +199,7 @@ void drawBrowse() {
         oled.drawHLine(0, 53, 128);
         oled.drawStr(2, 62, clip(message).c_str());
     } else if (files.empty()) {
-        oled.drawStr(2, 51, "No .TAP files yet:");
+        oled.drawStr(2, 51, "No TAP/TZX files yet:");
         oled.drawStr(2, 61, "copy via [USB drive]");
     }
 }
@@ -208,7 +208,7 @@ void drawBlockLines(const std::vector<TapBlock>& blocks, int i) {
     if (i < 0 || i >= (int)blocks.size()) return;
     oled.drawStr(2, 35, clip(player::describe(blocks[i])).c_str());
     // A data block is usually described by the header just before it.
-    if (blocks[i].flag != 0 && i > 0 && blocks[i - 1].flag == 0)
+    if (i > 0 && !TapeGen::isHeader(blocks[i]) && TapeGen::isHeader(blocks[i - 1]))
         oled.drawStr(2, 45, clip("  " + String(blocks[i - 1].name)).c_str());
 }
 
@@ -227,7 +227,7 @@ void drawPlayer() {
     const char* label = "";
     switch (player::state()) {
         case player::State::Playing: label = "> PLAY"; break;
-        case player::State::Paused: label = "|| PAUSE"; break;
+        case player::State::Paused: label = player::stoppedByTape() ? "|| STOPPED" : "|| PAUSE"; break;
         case player::State::Done: label = "DONE"; break;
         case player::State::Idle: label = "STOP"; break;
     }
@@ -238,6 +238,10 @@ void drawPlayer() {
     if (cur >= 0) drawBlockLines(blocks, cur);
     else if (player::state() == player::State::Playing) oled.drawStr(2, 35, "Lead-in...");
 
+    if (player::stoppedByTape()) {
+        oled.drawStr(2, 61, "click to continue");
+        return;
+    }
     uint32_t size = player::fileSize();
     uint32_t done = player::state() == player::State::Done ? size : player::bytesPlayed();
     int pct = size ? (int)((uint64_t)done * 100 / size) : 0;

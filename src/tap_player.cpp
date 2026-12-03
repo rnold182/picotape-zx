@@ -10,99 +10,55 @@
 namespace player {
 namespace {
 
-// Standard ROM loader timings, in T-states.
-constexpr uint32_t T_PILOT = 2168;
-constexpr uint32_t T_SYNC1 = 667;
-constexpr uint32_t T_SYNC2 = 735;
-constexpr uint32_t T_BIT0 = 855;
-constexpr uint32_t T_BIT1 = 1710;
-constexpr uint32_t PILOT_HEADER = 8063;
-constexpr uint32_t PILOT_DATA = 3223;
-constexpr uint32_t T_PER_MS = tape_out::CLOCK_HZ / 1000;
-constexpr uint32_t LEAD_IN_MS = 500;
-constexpr size_t MAX_BLOCKS = 256;
+constexpr uint32_t CHUNK_T = tape_out::CLOCK_HZ / 100;  // long pulses go out in 10 ms pieces
 
-SpscRing<uint8_t, 4096> ring;
+// About 0.5 s of pulses even at turbo speeds, so screen redraws and flash
+// reads on core 0 never starve the output.
+SpscRing<uint32_t, 4096> ring;
 
 // Shared between cores.
 volatile bool startReq = false;
 volatile bool stopReq = false;
 volatile bool running = false;
 volatile bool paused = false;
+volatile bool tapeStop = false;  // the pause came from the tape itself
 volatile bool eof = false;
 volatile uint32_t consumed = 0;
 volatile int32_t curBlock = -1;
-volatile int32_t firstBlock = 0;
-volatile bool inBlock = false;  // between the start of a pilot and the last bit
+volatile bool inBlock = false;   // between a block's first pulse and its last
 
 // Core 0 only.
-File file;
+class FileSource : public TapeSource {
+public:
+    File file;
+    uint32_t size() override { return file.size(); }
+    uint32_t read(uint32_t pos, uint8_t* buf, uint32_t n) override {
+        if (!file.seek(pos)) return 0;
+        int got = file.read(buf, n);
+        return got > 0 ? got : 0;
+    }
+};
+
+FileSource source;
+TapeGen gen;
 bool isOpen = false;
 bool finished = false;
 String openPath;
 uint32_t size = 0;
-std::vector<TapBlock> blockList;
-
-// Core 1 only: level of the next pulse.
-bool level = true;
-
-void scanBlocks(File& f, std::vector<TapBlock>& list) {
-    list.clear();
-    uint32_t fileLen = f.size();
-    uint32_t pos = 0;
-    while (pos + 2 <= fileLen && list.size() < MAX_BLOCKS) {
-        f.seek(pos);
-        uint8_t hdr[14];  // len(2) + flag + type + name(10)
-        int got = f.read(hdr, sizeof hdr);
-        if (got < 2) break;
-        TapBlock b = {};
-        b.offset = pos;
-        b.length = hdr[0] | (hdr[1] << 8);
-        if (got >= 3) b.flag = hdr[2];
-        if (b.flag == 0x00 && b.length == 19 && got >= 14) {
-            b.type = hdr[3];
-            memcpy(b.name, &hdr[4], 10);
-            for (int i = 0; i < 10; i++)
-                if (b.name[i] < 32 || b.name[i] > 126) b.name[i] = '?';
-        }
-        if (b.length) list.push_back(b);
-        pos += 2 + b.length;
-    }
-}
 
 void fill() {
-    uint8_t chunk[256];
-    while (!eof) {
-        uint32_t n = min<uint32_t>(ring.space(), sizeof chunk);
-        if (n == 0) return;
-        int got = file.read(chunk, n);
-        if (got <= 0) {
+    uint32_t words[64];
+    while (!eof && ring.space() >= 64) {
+        uint32_t n = gen.generate(words, 64);
+        ring.push(words, n);
+        if (gen.done()) {
             __dmb();
             eof = true;
-            return;
         }
-        ring.push(chunk, got);
     }
 }
 
 // --- core 1 engine ---
-
-int nextByte() {
-    uint8_t b;
-    for (;;) {
-        if (ring.pop(b)) {
-            consumed = consumed + 1;
-            return b;
-        }
-        if (stopReq) return -1;
-        if (eof) {
-            // The producer may have pushed its last bytes just before setting eof.
-            if (!ring.pop(b)) return -1;
-            consumed = consumed + 1;
-            return b;
-        }
-    }
-}
 
 bool pushRaw(bool lvl, uint32_t tstates) {
     while (paused || !tape_out::canPush()) {
@@ -113,104 +69,82 @@ bool pushRaw(bool lvl, uint32_t tstates) {
     return true;
 }
 
-bool pulse(uint32_t tstates) {
-    if (!pushRaw(level, tstates)) return false;
-    level = !level;
-    return true;
-}
-
-// Hold the line low, in short chunks so stop/pause stay responsive.
-bool holdLow(uint32_t ms) {
-    while (ms) {
-        uint32_t chunk = min<uint32_t>(ms, 10);
-        if (!pushRaw(false, chunk * T_PER_MS)) return false;
-        ms -= chunk;
+bool nextWord(uint32_t& w) {
+    for (;;) {
+        if (ring.pop(w)) return true;
+        if (stopReq) return false;
+        // The producer may have pushed its last words just before setting eof.
+        if (eof) return ring.pop(w);
     }
-    level = true;
-    return true;
-}
-
-// Silence after a block. The first part is on the opposite level so the
-// loader sees the closing edge of the last bit, then the line rests low.
-bool blockPause(uint32_t ms) {
-    if (level) {
-        if (!pulse(T_PER_MS)) return false;
-        ms = ms > 1 ? ms - 1 : 0;
-    }
-    return holdLow(ms);
-}
-
-bool sendByte(uint8_t v) {
-    for (int bit = 7; bit >= 0; bit--) {
-        uint32_t t = (v >> bit) & 1 ? T_BIT1 : T_BIT0;
-        if (!pulse(t) || !pulse(t)) return false;
-    }
-    return true;
-}
-
-bool playBlock(uint8_t flag, uint32_t len) {
-    uint32_t pilots = flag < 0x80 && !settings.shortPilot ? PILOT_HEADER : PILOT_DATA;
-    for (uint32_t i = 0; i < pilots; i++)
-        if (!pulse(T_PILOT)) return false;
-    if (!pulse(T_SYNC1) || !pulse(T_SYNC2)) return false;
-    if (!sendByte(flag)) return false;
-    for (uint32_t i = 1; i < len; i++) {
-        int b = nextByte();
-        if (b < 0 || !sendByte(b)) return false;
-    }
-    return true;
 }
 
 void runTape() {
-    level = true;
-    if (!holdLow(LEAD_IN_MS)) return;
-    for (int32_t n = firstBlock;;) {
-        int lo = nextByte();
-        if (lo < 0) return;
-        int hi = nextByte();
-        if (hi < 0) return;
-        uint32_t len = lo | (hi << 8);
-        if (len == 0) continue;
-        int flag = nextByte();
-        if (flag < 0) return;
-        curBlock = n++;
-        inBlock = true;
-        bool ok = playBlock(flag, len);
-        inBlock = false;
-        if (!ok || !blockPause(blockGapMs())) return;
-        if (flag >= 0x80 && settings.stopAfterData) paused = true;
+    uint32_t w;
+    while (nextWord(w)) {
+        if (tapeword::isMarker(w)) {
+            switch (tapeword::type(w)) {
+                case tapeword::BLOCK:
+                    curBlock = tapeword::arg(w);
+                    inBlock = true;
+                    break;
+                case tapeword::BLOCK_END: inBlock = false; break;
+                case tapeword::STOP:
+                    tapeStop = true;
+                    paused = true;
+                    break;
+                case tapeword::POS: consumed = tapeword::arg(w); break;
+            }
+            continue;
+        }
+        bool lvl = tapeword::level(w);
+        for (uint32_t t = tapeword::duration(w); t;) {
+            uint32_t chunk = t > CHUNK_T ? CHUNK_T : t;
+            if (!pushRaw(lvl, chunk)) return;
+            t -= chunk;
+        }
     }
 }
 
 }  // namespace
 
 bool scan(const char* path, std::vector<TapBlock>& out) {
-    File f = FatFS.open(path, "r");
-    if (!f) return false;
-    scanBlocks(f, out);
-    f.close();
-    return true;
+    FileSource src;
+    src.file = FatFS.open(path, "r");
+    if (!src.file) return false;
+    TapeGen g;
+    bool ok = g.load(src);
+    if (ok) out = g.blocks();
+    src.file.close();
+    return ok;
 }
 
 bool open(const char* path, int startBlock) {
     String p = path;  // path may point into openPath
     stop();
-    file = FatFS.open(p, "r");
-    if (!file) return false;
+    source.file = FatFS.open(p, "r");
+    if (!source.file) return false;
+    if (!gen.load(source)) {
+        source.file.close();
+        return false;
+    }
     openPath = p;
-    size = file.size();
-    scanBlocks(file, blockList);
-    if (startBlock < 0 || startBlock >= (int)blockList.size()) startBlock = 0;
-    uint32_t start = blockList.empty() ? 0 : blockList[startBlock].offset;
-    file.seek(start);
+    size = source.size();
+
+    GenOptions opt;
+    opt.shortPilot = settings.shortPilot;
+    opt.stopAfterData = settings.stopAfterData;
+    opt.tapGapMs = blockGapMs();
+    if (startBlock < 0 || startBlock >= (int)gen.blocks().size()) startBlock = 0;
+    gen.start(startBlock, opt);
 
     ring.reset();
     eof = false;
     paused = false;
+    tapeStop = false;
     stopReq = false;
-    consumed = start;
-    firstBlock = startBlock;
+    consumed = gen.blocks().empty() ? 0 : gen.blocks()[startBlock].offset;
     curBlock = -1;
+    inBlock = false;
     finished = false;
     isOpen = true;
     fill();
@@ -232,6 +166,7 @@ void togglePause() {
         seek(curBlock);
         return;
     }
+    tapeStop = false;
     paused = !paused;
 }
 
@@ -241,10 +176,11 @@ void stop() {
         while (startReq || running) tight_loop_contents();
         stopReq = false;
     }
-    if (isOpen) file.close();
+    if (isOpen) source.file.close();
     isOpen = false;
     finished = false;
     paused = false;
+    tapeStop = false;
     curBlock = -1;
 }
 
@@ -252,7 +188,7 @@ void service() {
     if (!isOpen) return;
     fill();
     if (!startReq && !running) {  // engine reached the end of the tape
-        file.close();
+        source.file.close();
         isOpen = false;
         finished = true;
     }
@@ -265,19 +201,54 @@ State state() {
     return finished ? State::Done : State::Idle;
 }
 
+bool stoppedByTape() { return isOpen && paused && tapeStop; }
 int currentBlock() { return curBlock; }
 uint32_t bytesPlayed() { return consumed; }
 uint32_t fileSize() { return size; }
-const std::vector<TapBlock>& blocks() { return blockList; }
+uint32_t unsupportedBlocks() { return gen.skippedBlocks(); }
+const std::vector<TapBlock>& blocks() { return gen.blocks(); }
 
 String describe(const TapBlock& b) {
     static const char* const TYPES[] = {"Program", "Num array", "Chr array", "Bytes"};
-    if (b.flag == 0x00 && b.length == 19) {
-        const char* t = b.type < 4 ? TYPES[b.type] : "Header";
-        return String(t) + ": " + b.name;
+    String name = String(b.name);
+    name.trim();
+    switch (b.id) {
+        case 0x10:
+        case 0x11: {
+            String prefix = b.id == 0x11 ? "Turbo " : "";
+            if (TapeGen::isHeader(b)) return prefix + (b.type < 4 ? TYPES[b.type] : "Header") + ": " + b.name;
+            if (b.flag == 0xFF && b.length >= 2) return prefix + "Data " + String(b.length - 2) + " bytes";
+            return prefix + "Block " + String(b.length) + " bytes";
+        }
+        case 0x12: return "Tone x" + String(b.length);
+        case 0x13: return "Pulses x" + String(b.length);
+        case 0x14: return "Pure data " + String(b.length) + " bytes";
+        case 0x15: return "Direct recording";
+        case 0x18: return b.type == 1 ? String("CSW recording") : String("CSW (zlib): skipped");
+        case 0x19: return "Generalized data";
+        case 0x20: return b.length ? "Pause " + String(b.length) + " ms" : String("Stop the tape");
+        case 0x21: return "Group: " + name;
+        case 0x22: return "Group end";
+        case 0x23: return "Jump";
+        case 0x24: return "Loop x" + String(b.length);
+        case 0x25: return "Loop end";
+        case 0x26: return "Call x" + String(b.length);
+        case 0x27: return "Return";
+        case 0x28: return "Select block";
+        case 0x2A: return "Stop (48K)";
+        case 0x2B: return "Set level";
+        case 0x30: return "Text: " + name;
+        case 0x31: return "Message: " + name;
+        case 0x32: return "Archive info";
+        case 0x33: return "Hardware info";
+        case 0x35: return "Custom info";
+        case 0x5A: return "Glue";
+        default: {
+            char s[16];
+            snprintf(s, sizeof s, "Block %02X", b.id);
+            return s;
+        }
     }
-    if (b.flag == 0xFF) return "Data " + String(b.length - 2) + " bytes";
-    return "Block " + String(b.length) + " bytes";
 }
 
 void engineBegin() { tape_out::begin(PIN_TAPE_OUT); }

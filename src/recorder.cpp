@@ -72,6 +72,7 @@ void finishBlock(bool ok) {
     if (!ok) errors++;
 
     TapBlock b = {};
+    b.id = 0x10;
     b.length = blockLen;
     b.flag = block[0];
     if (b.flag == 0x00 && blockLen == 19) {

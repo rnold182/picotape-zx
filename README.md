@@ -2,8 +2,8 @@
 
 A tape deck for the ZX Spectrum 48K, built on a Raspberry Pi RP2040.
 
-A tape deck replacement built on a Waveshare RP2040-Zero. It plays `.TAP` files into the
-Spectrum's EAR socket and records `SAVE`s from its MIC socket into new `.TAP` files. Files
+A tape deck replacement built on a Waveshare RP2040-Zero. It plays `.TAP` and `.TZX` files
+(including turbo and custom loaders) into the Spectrum's EAR socket and records `SAVE`s from its MIC socket into new `.TAP` files. Files
 live in the Pico's flash and you copy them on and off over USB.
 
 ## Hardware
@@ -76,7 +76,7 @@ like pressing STOP on a real deck. Click to continue when the game asks for the 
 or turn the knob to rewind to an earlier block.
 
 **USB drive:** pick `[USB drive]`, wait for the drive to appear on your PC, and copy `.TAP`
-files to its root. Then **eject** the drive on the PC to get back to the deck. The drive is
+or `.TZX` files to its root. Then **eject** the drive on the PC to get back to the deck. The drive is
 only offered while nothing is playing, so the PC and the deck never write to flash at the
 same time.
 
@@ -110,13 +110,41 @@ That file is plain `key=value` text, so you can also edit it from the PC over US
 
 *About* shows the firmware version and the free space.
 
+## TZX support
+
+TZX files describe the tape signal itself, so games with turbo or custom loaders work too.
+When a TZX file contains a *stop the tape* block, the deck pauses and shows **STOPPED**. Click to
+continue when the game asks for the next part.
+
+| Block | Status |
+|---|---|
+| 0x10 standard speed, 0x11 turbo speed | ✅ |
+| 0x12 pure tone, 0x13 pulse sequence, 0x14 pure data | ✅ |
+| 0x15 direct recording | ✅ |
+| 0x18 CSW recording | ✅ RLE; ⬜ Z-RLE (zlib), which is skipped and shown in the block list |
+| 0x19 generalized data | ✅ symbol tables up to 16 KB each |
+| 0x20 pause / stop the tape, 0x2A stop if 48K | ✅ |
+| 0x23 jump, 0x24/0x25 loop, 0x26/0x27 call/return | ✅ |
+| 0x2B set signal level | ✅ |
+| 0x21/0x22 group, 0x30 text, 0x31 message, 0x32 archive info, ... | shown in the block list, nothing to play |
+| 0x28 select block | ignored: plays straight through |
+
+The *Header pilot*, *Stop after data* and *Block gap* settings were made for TAP files. TZX
+files carry their own pauses, so *Block gap* applies only to TAP. The other two also affect
+standard-speed (0x10) blocks in TZX files.
+
 ## How playback works
 
-- Core 0 handles the UI and FatFS, and streams the file into a 4 KB ring buffer.
-- Core 1 converts bytes into half-wave durations using the standard ROM timings: pilot 2168 T
-  (8063 pulses for a header, 3223 for data), sync 667/735 T, bits 855/1710 T, and 1 s pauses.
+- Core 0 runs `TapeGen`, which indexes the TAP/TZX blocks and turns them into a stream of
+  `(level, duration)` pulse words. Markers between the words say "block N starts here",
+  "block ends", "stop the tape" and "file position". Up to 4096 words are buffered, which is
+  about 0.5 s even at turbo speeds.
+- Core 1 sends the pulse words to the PIO, and acts on the markers: it updates the current
+  block and progress, or pauses the tape.
 - A 4-instruction PIO program clocked at 3.5 MHz (1 cycle = 1 Z80 T-state) toggles GP2 with
   exact timing.
+- TAP blocks use the standard ROM timings: pilot 2168 T (8063 pulses for a header, 3223 for
+  data), sync 667/735 T, bits 855/1710 T, then a pause.
 
 ## How recording works
 
@@ -129,13 +157,30 @@ That file is plain `key=value` text, so you can also edit it from the PC over US
 - Core 0 collects each block in RAM and appends it to `REC.TMP`, which is renamed when you save.
 - GP2 is switched to high impedance while recording, so it doesn't load the shared jack.
 
-### Decoder tests on a PC
+## Tests on a PC
 
-`tools/decoder_test.cpp` runs the same decoder code against WAV files, and against generated
-signals: various levels, DC offsets, noise, ±8% speed, timing jitter, and noise with no signal.
+The tape generator and the decoder are plain C++, so they can be tested with any desktop
+compiler. On Windows with MinGW, add `-static`, so an older `libstdc++` DLL on the PATH can't
+break the program.
+
+**`tools/tzx_test.cpp`** encodes the same data with every TZX block type that can carry it,
+and checks that the generated pulse trains are identical. It also covers loops, jumps, calls,
+stop blocks, the settings, decoding everything back with the recorder's decoder, and
+truncated or garbage files. Given a file, it lists the blocks and decodes the standard-speed
+data:
 
 ```bash
-g++ -O2 -std=c++17 -Isrc tools/decoder_test.cpp src/tap_decoder.cpp -o decoder_test
+g++ -O2 -std=c++17 -static -Isrc tools/tzx_test.cpp src/tape_gen.cpp src/tap_decoder.cpp -o tzx_test
+```
+
+Then run `tzx_test`, or `tzx_test game.tzx`.
+
+**`tools/decoder_test.cpp`** runs the recording decoder against WAV files, and against
+generated signals: various levels, DC offsets, noise, ±8% speed, timing jitter, and noise
+with no signal:
+
+```bash
+g++ -O2 -std=c++17 -static -Isrc tools/decoder_test.cpp src/tap_decoder.cpp -o decoder_test
 ```
 
 Then `decoder_test --synth`, or `decoder_test file.wav [volts_pp] [offset_v] [out.tap]`.
@@ -146,7 +191,8 @@ Then `decoder_test --synth`, or `decoder_test file.wav [volts_pp] [offset_v] [ou
 2. ✅ TAP playback (PIO)
 3. ✅ Recording: ADC + DMA on GP26, pulse decoder, checksum check, naming from the header
 4. ✅ Polish: block seek, file menu (block list, delete), settings screen, screen blanking
-5. ⬜ Maybe: TZX support (turbo and custom loaders), subfolders
+5. ✅ TZX playback (turbo and custom loaders, loops, stop blocks)
+6. ⬜ Maybe: CSW Z-RLE, subfolders, 128K mode (ignore "stop if 48K")
 
 ## Troubleshooting
 
